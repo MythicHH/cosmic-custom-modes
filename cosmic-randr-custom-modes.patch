@@ -1,0 +1,41 @@
+diff --git a/lib/src/context.rs b/lib/src/context.rs
+index fae7c52..64b309b 100644
+--- a/lib/src/context.rs
++++ b/lib/src/context.rs
+@@ -230,6 +230,14 @@ impl Configuration {
+     }
+ }
+ 
++/// Size to request as a custom mode, if it is a usable one.
++fn custom_size(size: Option<(u32, u32)>) -> Option<(i32, i32)> {
++    let (width, height) = size?;
++    let width = i32::try_from(width).ok().filter(|w| *w > 0)?;
++    let height = i32::try_from(height).ok().filter(|h| *h > 0)?;
++    Some((width, height))
++}
++
+ fn send_mode_to_config_head(
+     head: &OutputHead,
+     head_config: ZwlrOutputConfigurationHeadV1,
+@@ -298,13 +306,19 @@ fn send_mode_to_config_head(
+ 
+         if let Some(mode) = mode {
+             head_config.set_mode(&mode.wlr_mode);
+-            Ok(())
++        } else if let Some((width, height)) = custom_size(args.size) {
++            head_config.set_custom_mode(width, height, refresh);
+         } else {
+-            Err(ConfigurationError::ModeNotFound)
++            return Err(ConfigurationError::ModeNotFound);
+         }
++        Ok(())
+     } else if let Some(mode) = mode_iter().next() {
+         head_config.set_mode(&mode.wlr_mode);
+         Ok(())
++    } else if let Some((width, height)) = custom_size(args.size) {
++        // A refresh of 0 lets the compositor choose.
++        head_config.set_custom_mode(width, height, 0);
++        Ok(())
+     } else {
+         Err(ConfigurationError::ModeNotFound)
+     }

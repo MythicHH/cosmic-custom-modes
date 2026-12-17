@@ -1,0 +1,143 @@
+diff --git a/cosmic-settings/src/pages/display/mod.rs b/cosmic-settings/src/pages/display/mod.rs
+index c6b486f..c3dfebf 100644
+--- a/cosmic-settings/src/pages/display/mod.rs
++++ b/cosmic-settings/src/pages/display/mod.rs
+@@ -98,6 +98,10 @@ pub enum Message {
+     VariableRefreshRate(usize),
+     /// Set the resolution of a display.
+     Resolution(usize),
++    /// Text typed into the custom resolution field.
++    CustomResolutionInput(String),
++    /// Apply the typed custom resolution.
++    CustomResolution,
+     /// Set the preferred scale for a display.
+     Scale(usize),
+     /// Adjust the display scale.
+@@ -199,6 +203,7 @@ struct ViewCache {
+     refresh_rate_selected: Option<usize>,
+     vrr_selected: Option<usize>,
+     resolution_selected: Option<usize>,
++    custom_resolution: String,
+     scale_selected: Option<usize>,
+ }
+ 
+@@ -617,6 +622,10 @@ impl Page {
+ 
+             Message::Resolution(option) => return self.set_resolution(option),
+ 
++            Message::CustomResolutionInput(input) => self.cache.custom_resolution = input,
++
++            Message::CustomResolution => return self.set_custom_resolution(),
++
+             Message::Scale(option) => {
+                 self.adjusted_scale = 0;
+                 return self.set_scale(option);
+@@ -772,6 +781,7 @@ impl Page {
+             _ => None,
+         };
+         self.cache.resolution_selected = None;
++        self.cache.custom_resolution.clear();
+         self.cache.refresh_rate_selected = None;
+         self.cache.vrr_selected = None;
+ 
+@@ -1045,6 +1055,36 @@ impl Page {
+         Task::batch(tasks)
+     }
+ 
++    /// Apply a resolution typed as `WIDTHxHEIGHT` or `WIDTHxHEIGHT@HZ`.
++    pub fn set_custom_resolution(&mut self) -> Task<app::Message> {
++        let Some(output) = self.list.outputs.get(self.active_display) else {
++            return Task::none();
++        };
++
++        let (Some(old_resolution), Some(old_rate)) =
++            (self.config.resolution, self.config.refresh_rate)
++        else {
++            return Task::none();
++        };
++
++        let Some((width, height, rate)) =
++            parse_custom_resolution(&self.cache.custom_resolution, old_rate)
++        else {
++            return Task::none();
++        };
++
++        let request = Randr::Mode(width, height, rate);
++        let revert_request = Randr::Mode(old_resolution.0, old_resolution.1, old_rate);
++
++        self.config.resolution = Some((width, height));
++        self.config.refresh_rate = Some(rate);
++
++        Task::batch(vec![
++            self.exec_randr(output, request),
++            self.set_dialog(revert_request, &request),
++        ])
++    }
++
+     /// Set the scale of the active display.
+     pub fn set_scale(&mut self, option: usize) -> Task<app::Message> {
+         let Some(output) = self.list.outputs.get(self.active_display) else {
+@@ -1250,6 +1290,7 @@ pub fn display_configuration() -> Section<crate::pages::Message> {
+         refresh_rate = fl!("display", "refresh-rate");
+         vrr = fl!("vrr");
+         resolution = fl!("display", "resolution");
++        custom_resolution = fl!("display", "custom-resolution");
+         scale = fl!("display", "scale");
+         additional_scale_options = fl!("display", "additional-scale-options");
+         orientation = fl!("orientation");
+@@ -1299,6 +1340,17 @@ pub fn display_configuration() -> Section<crate::pages::Message> {
+                     ),
+                 ];
+ 
++                items.insert(
++                    1,
++                    widget::settings::item(
++                        &descriptions[custom_resolution],
++                        widget::text_input("2560x1080@60", &page.cache.custom_resolution)
++                            .width(cosmic::iced::Length::Fixed(200.0))
++                            .on_input(Message::CustomResolutionInput)
++                            .on_submit(|_| Message::CustomResolution),
++                    ),
++                );
++
+                 if let Some(vrr_selected) = page.cache.vrr_selected {
+                     items.push(widget::settings::item(
+                         &descriptions[vrr],
+@@ -1422,6 +1474,25 @@ pub fn display_configuration() -> Section<crate::pages::Message> {
+         })
+ }
+ 
++/// Parses `WIDTHxHEIGHT[@HZ]` into a size and a refresh rate in mHz.
++fn parse_custom_resolution(input: &str, default_rate: u32) -> Option<(u32, u32, u32)> {
++    let (size, rate) = match input.split_once('@') {
++        Some((size, hz)) => {
++            let hz: f64 = hz.trim().parse().ok()?;
++            if !(20.0..=1000.0).contains(&hz) {
++                return None;
++            }
++            (size, (hz * 1000.0).round() as u32)
++        }
++        None => (input, default_rate),
++    };
++    let (width, height) = size.trim().split_once(['x', 'X', '\u{d7}'])?;
++    let width = width.trim().parse().ok()?;
++    let height = height.trim().parse().ok()?;
++    let valid = 200..=16384;
++    (valid.contains(&width) && valid.contains(&height)).then_some((width, height, rate))
++}
++
+ fn cache_rates(cached_rates: &mut Vec<String>, rates: &[u32]) {
+     cached_rates.clear();
+ 
+diff --git a/i18n/en/cosmic_settings.ftl b/i18n/en/cosmic_settings.ftl
+index 3c4f8ee..1885f70 100644
+--- a/i18n/en/cosmic_settings.ftl
++++ b/i18n/en/cosmic_settings.ftl
+@@ -607,6 +607,7 @@ display = Displays
+     .options = Display options
+     .refresh-rate = Refresh rate
+     .resolution = Resolution
++    .custom-resolution = Custom resolution (press Enter)
+     .scale = Scale
+     .additional-scale-options = Additional scale options
+ 

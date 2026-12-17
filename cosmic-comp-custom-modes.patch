@@ -1,0 +1,191 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6ea7d460..b816d22d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -685,6 +685,7 @@ dependencies = [
+  "cosmic-settings-config",
+  "cosmic-settings-daemon-config",
+  "cosmic-text",
++ "drm-ffi 0.9.1",
+  "egui",
+  "egui_plot",
+  "futures-util",
+diff --git a/Cargo.toml b/Cargo.toml
+index 09341347..1a183869 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -31,6 +31,7 @@ cosmic-settings-daemon-config = { git = "https://github.com/pop-os/cosmic-settin
+ ] }
+ cosmic-text = { version = "0.19", features = ["shape-run-cache"] }
+ libdisplay-info = "0.3.0"
++drm-ffi = "0.9.1"
+ egui = { version = "0.31.1", optional = true }
+ egui_plot = { version = "0.31.0", optional = true }
+ i18n-embed = { version = "0.16", features = [
+diff --git a/src/backend/kms/drm_helpers.rs b/src/backend/kms/drm_helpers.rs
+index 4e2b2a72..a093b4d3 100644
+--- a/src/backend/kms/drm_helpers.rs
++++ b/src/backend/kms/drm_helpers.rs
+@@ -365,3 +365,92 @@ pub fn panel_orientation(dev: &impl ControlDevice, conn: connector::Handle) -> R
+         _ => Err(anyhow!("panel orientation has wrong value type")),
+     }
+ }
++
++/// Builds a mode for a resolution the display did not advertise,
++/// using VESA CVT reduced blanking v2 timings.
++///
++/// `refresh` is in mHz. The kernel driver and the display may still reject it.
++pub fn cvt_rb2_mode(width: i32, height: i32, refresh: u32) -> Option<Mode> {
++    const H_BLANK: u64 = 80;
++    const H_FRONT: u64 = 8;
++    const H_SYNC: u64 = 32;
++    const V_SYNC: u64 = 8;
++    const V_BACK: u64 = 6;
++    const MIN_V_BLANK_US: f64 = 460.0;
++
++    if !(200..=16384).contains(&width)
++        || !(200..=16384).contains(&height)
++        || !(20_000..=1_000_000).contains(&refresh)
++    {
++        return None;
++    }
++    let (width, height) = (width as u64, height as u64);
++
++    let frame_us = 1_000_000_000.0 / refresh as f64;
++    if frame_us <= MIN_V_BLANK_US {
++        return None;
++    }
++    let line_us = (frame_us - MIN_V_BLANK_US) / height as f64;
++    let v_blank = ((MIN_V_BLANK_US / line_us) as u64 + 1).max(1 + V_SYNC + V_BACK);
++    let htotal = width + H_BLANK;
++    let vtotal = height + v_blank;
++    // kHz, rounded to nearest
++    let clock = (refresh as u64 * htotal * vtotal + 500_000) / 1_000_000;
++
++    let mut name = [0; 32];
++    for (dst, src) in name.iter_mut().zip(format!("{width}x{height}").bytes()) {
++        *dst = src as _;
++    }
++
++    Some(Mode::from(drm_ffi::drm_mode_modeinfo {
++        clock: u32::try_from(clock).ok()?,
++        hdisplay: width as u16,
++        hsync_start: (width + H_FRONT) as u16,
++        hsync_end: (width + H_FRONT + H_SYNC) as u16,
++        htotal: htotal as u16,
++        hskew: 0,
++        vdisplay: height as u16,
++        vsync_start: u16::try_from(vtotal - V_BACK - V_SYNC).ok()?,
++        vsync_end: u16::try_from(vtotal - V_BACK).ok()?,
++        vtotal: u16::try_from(vtotal).ok()?,
++        vscan: 0,
++        vrefresh: (refresh + 500) / 1000,
++        flags: drm_ffi::DRM_MODE_FLAG_PHSYNC | drm_ffi::DRM_MODE_FLAG_NVSYNC,
++        type_: drm_ffi::DRM_MODE_TYPE_USERDEF,
++        name,
++    }))
++}
++
++#[cfg(test)]
++mod cvt_tests {
++    use super::*;
++
++    #[test]
++    fn matches_cvt_rb2_reference() {
++        let mode = cvt_rb2_mode(1920, 1080, 60_000).unwrap();
++        assert_eq!(mode.size(), (1920, 1080));
++        assert_eq!(mode.hsync(), (1928, 1960, 2000));
++        assert_eq!(mode.vsync(), (1097, 1105, 1111));
++        assert_eq!(mode.clock(), 133_320);
++    }
++
++    #[test]
++    fn arbitrary_sizes_keep_the_requested_refresh() {
++        for (w, h, hz) in [
++            (1280, 1024, 75_000),
++            (2561, 1080, 59_940),
++            (1440, 1440, 120_000),
++        ] {
++            let mode = cvt_rb2_mode(w, h, hz).unwrap();
++            assert_eq!(mode.size(), (w as u16, h as u16));
++            assert!(calculate_refresh_rate(mode).abs_diff(hz) <= 2);
++        }
++    }
++
++    #[test]
++    fn rejects_nonsense() {
++        assert!(cvt_rb2_mode(-1, 1080, 60_000).is_none());
++        assert!(cvt_rb2_mode(1920, 0, 60_000).is_none());
++        assert!(cvt_rb2_mode(1920, 1080, 0).is_none());
++    }
++}
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 1445859b..555418a6 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -1114,7 +1114,7 @@ impl KmsGuard<'_> {
+                 let drm = &mut device.drm;
+                 let conn = surface.connector;
+                 let conn_info = drm.device().get_connector(conn, false)?;
+-                let mode = conn_info
++                let advertised = conn_info
+                     .modes()
+                     .iter()
+                     // match the size
+@@ -1130,9 +1130,37 @@ impl KmsGuard<'_> {
+                             None => -refresh_rate,
+                         }
+                     })
+-                    .ok_or(anyhow::anyhow!("Unable to find matching mode"))?;
++                    .filter(|mode| {
++                        output_config.0.mode.1.is_none_or(|wanted| {
++                            drm_helpers::calculate_refresh_rate(**mode).abs_diff(wanted) <= 1000
++                        })
++                    })
++                    .copied();
++                // otherwise generate timings for the requested mode
++                let mode = match advertised {
++                    Some(mode) => mode,
++                    None => {
++                        let size = output_config.mode_size();
++                        drm_helpers::cvt_rb2_mode(size.w, size.h, output_config.mode_refresh())
++                            .ok_or(anyhow::anyhow!("Unable to create custom mode"))?
++                    }
++                };
+ 
+                 if !test_only {
++                    // forget custom modes that are no longer in use (or were rejected)
++                    let current = surface.output.current_mode();
++                    for stale in surface.output.modes().into_iter().filter(|m| {
++                        Some(*m) != current
++                            && !conn_info.modes().iter().any(|advertised| {
++                                let (w, h) = advertised.size();
++                                m.size == (w as i32, h as i32).into()
++                                    && m.refresh
++                                        == drm_helpers::calculate_refresh_rate(*advertised) as i32
++                            })
++                    }) {
++                        surface.output.delete_mode(stale);
++                    }
++
+                     if !surface.is_active() {
+                         let mut planes = drm
+                             .device()
+@@ -1189,7 +1217,7 @@ impl KmsGuard<'_> {
+                             let compositor = drm
+                                 .initialize_output(
+                                     *crtc,
+-                                    *mode,
++                                    mode,
+                                     &[conn],
+                                     &surface.output,
+                                     Some(planes.clone()),
+@@ -1297,7 +1325,7 @@ impl KmsGuard<'_> {
+                             elements.add_output(crtc, CLEAR_COLOR, output_elements);
+                         }
+ 
+-                        drm.use_mode(&surface.crtc, *mode, &mut renderer, &elements)
++                        drm.use_mode(&surface.crtc, mode, &mut renderer, &elements)
+                             .context("Failed to apply new mode")?;
+                     }
+                 }
