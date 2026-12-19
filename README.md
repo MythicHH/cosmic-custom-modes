@@ -1,3 +1,6 @@
+# I have just found out you can set custom modes via cosmic-randr in the command line, this is still useful if you want a GUI for it but tbh just use the CLI.
+
+
 # COSMIC custom display modes
 
 Patches that let COSMIC use resolutions and aspect ratios your display does not advertise.
